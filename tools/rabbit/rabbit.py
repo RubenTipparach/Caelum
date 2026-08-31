@@ -39,6 +39,7 @@ EYE_L = (0.215, -0.44, 1.30)
 EYE_R = (-0.215, -0.44, 1.30)
 EYE_R_RAD = 0.088
 NOSE = (0.0, -0.618, 1.148)
+NOSE_RADII = (0.062, 0.052, 0.044)
 
 
 def _ear(p, line, scale=1.0, shift=0.0, k=0.045):
@@ -83,7 +84,7 @@ def body(p):
     d = smooth_subtract(d, inner_ear(p), 0.055)
 
     # Nose and eyes sit slightly proud of the face.
-    d = smooth_union(d, ellipsoid(p, NOSE, (0.062, 0.052, 0.044)), 0.035)
+    d = smooth_union(d, ellipsoid(p, NOSE, NOSE_RADII), 0.035)
     d = smooth_union(d, sphere(p, EYE_L, EYE_R_RAD), 0.022)
     d = smooth_union(d, sphere(p, EYE_R, EYE_R_RAD), 0.022)
 
@@ -112,31 +113,37 @@ def eyes(p):
 
 
 def nose(p):
-    return ellipsoid(p, NOSE, (0.062, 0.052, 0.044))
+    return ellipsoid(p, NOSE, NOSE_RADII)
 
 
 def tail(p):
     return sphere(p, (0.0, 0.60, 0.60), 0.175)
 
 
-def belly(p):
-    """Not part of the shape - a volume that just repaints the fur lighter."""
-    chest = ellipsoid(p, (0.0, -0.30, 0.60), (0.34, 0.34, 0.52))
-    chin = ellipsoid(p, (0.0, -0.46, 1.02), (0.22, 0.22, 0.16))
-    return np.minimum(chest, chin)
+# Analytic parts that render.py rebuilds as shader-space masks. Their edges
+# then resolve per pixel; tagging them onto triangles instead leaves a ragged,
+# speckled seam wherever the part blends softly into the fur around it.
+EYE_SHELLS = [(EYE_L, (EYE_R_RAD,) * 3), (EYE_R, (EYE_R_RAD,) * 3)]
+NOSE_SHELLS = [(NOSE, NOSE_RADII)]
+
+# The pale chest marking. Not part of the shape and not a mesh region either:
+# render.py rebuilds these same ellipsoids in shader space, so the marking gets
+# a soft per-pixel edge instead of one that follows triangle boundaries.
+BELLY_ELLIPSOIDS = [
+    ((0.0, -0.30, 0.60), (0.34, 0.34, 0.52)),   # chest and stomach
+    ((0.0, -0.46, 1.02), (0.22, 0.22, 0.16)),   # under the chin
+]
 
 
-# Material lookup. SURFACE parts claim vertices lying on their own surface;
-# VOLUME parts claim any vertex inside them. First match in this order wins,
-# so the small features out-rank the fur they sit in.
+# Material regions, highest priority first: a vertex joins the first region
+# whose field puts it within `threshold`. The test is one-sided on purpose -
+# an |d| < tol band leaves a no-man's-land just outside each part that falls
+# through to fur, which speckles the boundary instead of drawing a clean edge.
 MATERIALS = [
-    ('Eye',      eyes,       'surface', 0.020),
-    ('Nose',     nose,       'surface', 0.022),
-    ('InnerEar', inner_ear,  'surface', 0.030),
-    ('EarOuter', ear_outer, 'volume',  0.0),
-    ('Tail',     tail,       'surface', 0.030),
-    ('Belly',    belly,      'volume',  0.0),
-    ('Fur',      None,       'default', 0.0),
+    ('InnerEar', inner_ear,  0.016),
+    ('EarOuter', ear_outer,  0.000),
+    ('Tail',     tail,       0.022),
+    ('Fur',      None,       0.000),
 ]
 
 
@@ -144,12 +151,10 @@ def classify(pts):
     """Assign one material index per vertex."""
     ids = np.full(len(pts), len(MATERIALS) - 1, np.int32)
     unassigned = np.ones(len(pts), bool)
-    for i, (_, fn, kind, tol) in enumerate(MATERIALS):
-        if kind == 'default':
+    for i, (_, fn, threshold) in enumerate(MATERIALS):
+        if fn is None:
             continue
-        d = fn(pts)
-        hit = (np.abs(d) < tol) if kind == 'surface' else (d < 0.0)
-        hit &= unassigned
+        hit = (fn(pts) < threshold) & unassigned
         ids[hit] = i
         unassigned &= ~hit
     return ids

@@ -2,18 +2,25 @@
 
     blender --background --python render.py -- --obj rabbit.obj --out shot.png
 
-Runs headless. `--engine workbench` gives a two-second composition preview;
-the default Cycles path is the real render.
+Runs headless. Workbench needs a GL context and so is unavailable in that
+mode - preview with low-sample Cycles instead.
 """
 
 import math
+import os
 import sys
 
 import bpy
 from mathutils import Vector
 
-TARGET = Vector((0.0, -0.05, 1.21))     # what the camera looks at
-EYE_POINT = Vector((-0.215, -0.44, 1.30))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rabbit import (BELLY_ELLIPSOIDS, EYE_SHELLS,   # noqa: E402
+                    NOSE_SHELLS)          # shares the sculpt's own numbers
+
+TARGET = Vector((0.0, -0.05, 1.21))          # what the camera looks at
+EYE_POINT = Vector((-0.215, -0.44, 1.30))    # what it focuses on
+FUR_COLOR = (0.165, 0.112, 0.078, 1.0)
+BELLY_COLOR = (0.640, 0.575, 0.485, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -24,20 +31,30 @@ def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
-def principled(name, **kw):
-    mat = bpy.data.materials.new(name)
-    mat.use_nodes = True
-    bsdf = mat.node_tree.nodes['Principled BSDF']
+def set_sockets(node, name, **kw):
     for key, value in kw.items():
         socket = key.replace('_', ' ').title().replace('Ior', 'IOR')
-        if socket in bsdf.inputs:
-            bsdf.inputs[socket].default_value = value
-        else:
+        if socket not in node.inputs:
             raise KeyError(f'{name}: no socket {socket!r}')
+        node.inputs[socket].default_value = value
+
+
+def principled(name, **kw):
+    """A new material whose surface is a single Principled BSDF."""
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    set_sockets(mat.node_tree.nodes['Principled BSDF'], name, **kw)
     return mat
 
 
-def add_fur_bump(mat, scale=180.0, strength=0.34, detail=8.0):
+def add_bsdf(nt, name, **kw):
+    """An extra Principled BSDF inside an existing tree, to be mixed in."""
+    node = nt.nodes.new('ShaderNodeBsdfPrincipled')
+    set_sockets(node, name, **kw)
+    return node
+
+
+def add_fur_bump(mat, scale=240.0, strength=0.15, detail=8.0):
     """Fine noise bump so the fur catches the key light instead of reading
     like polished plastic."""
     nt = mat.node_tree
@@ -52,6 +69,85 @@ def add_fur_bump(mat, scale=180.0, strength=0.34, detail=8.0):
     nt.links.new(noise.outputs['Fac'], bump.inputs['Height'])
     nt.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
     return mat
+
+
+def mix_color(nt, factor, color_a, color_b):
+    """Mix two colours by a float factor. ShaderNodeMix carries same-named
+    sockets for every data type, so pick them by type rather than by name."""
+    node = nt.nodes.new('ShaderNodeMix')
+    node.data_type = 'RGBA'
+    a, b = [i for i in node.inputs if i.name in ('A', 'B') and i.type == 'RGBA']
+    a.default_value, b.default_value = color_a, color_b
+    fac = next(i for i in node.inputs if i.name == 'Factor' and i.type == 'VALUE')
+    nt.links.new(factor, fac)
+    return next(o for o in node.outputs if o.type == 'RGBA')
+
+
+def object_coord(nt):
+    """Object-space position. The OBJ imports unrotated with its origin at the
+    world origin, so this is exactly the sculpt's own coordinate system."""
+    return nt.nodes.new('ShaderNodeTexCoord').outputs['Object']
+
+
+def normalized_distance(nt, coord, center, radii):
+    """|p - center| / radii, which is exactly 1.0 on the shell."""
+    sub = nt.nodes.new('ShaderNodeVectorMath')
+    sub.operation = 'SUBTRACT'
+    sub.inputs[1].default_value = center
+    nt.links.new(coord, sub.inputs[0])
+    div = nt.nodes.new('ShaderNodeVectorMath')
+    div.operation = 'DIVIDE'
+    div.inputs[1].default_value = radii
+    nt.links.new(sub.outputs['Vector'], div.inputs[0])
+    length = nt.nodes.new('ShaderNodeVectorMath')
+    length.operation = 'LENGTH'
+    nt.links.new(div.outputs['Vector'], length.inputs[0])
+    return length.outputs['Value']
+
+
+def shell_mask(nt, coord, shells, inner, outer, wobble=0.0):
+    """1 inside the union of `shells`, 0 outside, smoothstepped between.
+
+    Evaluating a region here rather than tagging mesh faces with it means the
+    boundary is resolved per pixel, so it stays clean where a part blends
+    softly into the fur instead of zig-zagging along triangle edges.
+    """
+    field = normalized_distance(nt, coord, *shells[0])
+    for center, radii in shells[1:]:
+        merge = nt.nodes.new('ShaderNodeMath')
+        merge.operation = 'MINIMUM'
+        nt.links.new(field, merge.inputs[0])
+        nt.links.new(normalized_distance(nt, coord, center, radii), merge.inputs[1])
+        field = merge.outputs['Value']
+
+    if wobble:
+        # Break up the outline so a marking does not read as a perfect ellipse.
+        noise = nt.nodes.new('ShaderNodeTexNoise')
+        noise.inputs['Scale'].default_value = 7.0
+        noise.inputs['Detail'].default_value = 5.0
+        centred = nt.nodes.new('ShaderNodeMath')
+        centred.operation = 'SUBTRACT'
+        centred.inputs[1].default_value = 0.5
+        nt.links.new(noise.outputs['Fac'], centred.inputs[0])
+        scaled = nt.nodes.new('ShaderNodeMath')
+        scaled.operation = 'MULTIPLY'
+        scaled.inputs[1].default_value = wobble
+        nt.links.new(centred.outputs['Value'], scaled.inputs[0])
+        offset = nt.nodes.new('ShaderNodeMath')
+        offset.operation = 'ADD'
+        nt.links.new(field, offset.inputs[0])
+        nt.links.new(scaled.outputs['Value'], offset.inputs[1])
+        field = offset.outputs['Value']
+
+    ramp = nt.nodes.new('ShaderNodeMapRange')
+    ramp.interpolation_type = 'SMOOTHSTEP'
+    ramp.clamp = True
+    ramp.inputs['From Min'].default_value = inner
+    ramp.inputs['From Max'].default_value = outer
+    ramp.inputs['To Min'].default_value = 1.0     # inside the shell
+    ramp.inputs['To Max'].default_value = 0.0     # out in the fur
+    nt.links.new(field, ramp.inputs['Value'])
+    return ramp.outputs['Result']
 
 
 def area_light(name, location, energy, color, size, target=TARGET, spread=None):
@@ -88,27 +184,55 @@ def import_rabbit(path):
 
 def shade_rabbit(obj):
     fur = add_fur_bump(principled(
-        'FurShade', base_color=(0.208, 0.148, 0.106, 1.0), roughness=0.78,
+        'FurShade', base_color=FUR_COLOR, roughness=0.78,
         specular_ior_level=0.24, sheen_weight=0.38,
         sheen_tint=(1.0, 0.86, 0.74, 1.0), sheen_roughness=0.35,
         subsurface_weight=0.14, subsurface_radius=(0.14, 0.06, 0.035)))
 
-    belly = add_fur_bump(principled(
-        'BellyShade', base_color=(0.625, 0.552, 0.462, 1.0), roughness=0.80,
-        specular_ior_level=0.24, sheen_weight=0.50,
-        sheen_tint=(1.0, 0.93, 0.86, 1.0), sheen_roughness=0.30,
-        subsurface_weight=0.20, subsurface_radius=(0.20, 0.10, 0.06)))
+    # The chest marking, the eyes and the nose are all painted on in shader
+    # space instead of being their own mesh regions. Each is a plain analytic
+    # shape, so its mask is exact and antialiased, and the eyes in particular
+    # stop showing the speckled rim that a per-face tag leaves behind.
+    nt = fur.node_tree
+    coord = object_coord(nt)
+    bsdf = nt.nodes['Principled BSDF']
+    nt.links.new(
+        mix_color(nt, shell_mask(nt, coord, BELLY_ELLIPSOIDS, 0.86, 1.08,
+                                 wobble=0.22), FUR_COLOR, BELLY_COLOR),
+        bsdf.inputs['Base Color'])
+
+    eye = add_bsdf(nt, 'eye', base_color=(0.020, 0.014, 0.012, 1.0),
+                   roughness=0.075, specular_ior_level=0.85,
+                   coat_weight=0.9, coat_roughness=0.04)
+    nose = add_bsdf(nt, 'nose', base_color=(0.400, 0.180, 0.180, 1.0),
+                    roughness=0.16, specular_ior_level=0.75,
+                    coat_weight=0.65, coat_roughness=0.10,
+                    subsurface_weight=0.30, subsurface_radius=(0.20, 0.06, 0.05))
+
+    # These bands sit just *outside* their shell. A belly marking is a volume
+    # the surface passes through, so its mask crosses 1.0; an eye or a nose is
+    # itself the surface, sitting at almost exactly 1.0, so a band centred
+    # there would catch the part mid-fade and dissolve it into the fur.
+    surface = bsdf.outputs['BSDF']
+    for node, shells, inner, outer in ((nose, NOSE_SHELLS, 1.06, 1.30),
+                                       (eye, EYE_SHELLS, 1.04, 1.16)):
+        mix = nt.nodes.new('ShaderNodeMixShader')
+        nt.links.new(shell_mask(nt, coord, shells, inner, outer), mix.inputs['Fac'])
+        nt.links.new(surface, mix.inputs[1])
+        nt.links.new(node.outputs['BSDF'], mix.inputs[2])
+        surface = mix.outputs['Shader']
+    nt.links.new(surface, nt.nodes['Material Output'].inputs['Surface'])
 
     tail = add_fur_bump(principled(
         'TailShade', base_color=(0.780, 0.740, 0.690, 1.0), roughness=0.82,
         specular_ior_level=0.22, sheen_weight=0.62,
         sheen_tint=(1.0, 0.95, 0.90, 1.0), sheen_roughness=0.25),
-        scale=90.0, strength=0.35)
+        scale=140.0, strength=0.20)
 
     # Thin, blood-rich skin - the back light shines straight through it.
     inner = principled(
-        'InnerEarShade', base_color=(0.620, 0.235, 0.215, 1.0), roughness=0.52,
-        specular_ior_level=0.42, subsurface_weight=0.85,
+        'InnerEarShade', base_color=(0.530, 0.205, 0.190, 1.0), roughness=0.52,
+        specular_ior_level=0.42, subsurface_weight=0.72,
         subsurface_radius=(0.60, 0.16, 0.11), subsurface_scale=0.23)
 
     ear_outer = add_fur_bump(principled(
@@ -116,19 +240,10 @@ def shade_rabbit(obj):
         specular_ior_level=0.26, sheen_weight=0.40,
         sheen_tint=(1.0, 0.84, 0.72, 1.0), sheen_roughness=0.35,
         subsurface_weight=0.60, subsurface_radius=(0.70, 0.19, 0.12),
-        subsurface_scale=0.21), scale=200.0, strength=0.22)
+        subsurface_scale=0.21), scale=260.0, strength=0.11)
 
-    eye = principled(
-        'EyeShade', base_color=(0.020, 0.014, 0.012, 1.0), roughness=0.075,
-        specular_ior_level=0.85, coat_weight=0.9, coat_roughness=0.04)
-
-    nose = principled(
-        'NoseShade', base_color=(0.400, 0.180, 0.180, 1.0), roughness=0.16,
-        specular_ior_level=0.75, coat_weight=0.65, coat_roughness=0.10,
-        subsurface_weight=0.30, subsurface_radius=(0.20, 0.06, 0.05))
-
-    by_name = {'Fur': fur, 'Belly': belly, 'Tail': tail, 'InnerEar': inner,
-               'EarOuter': ear_outer, 'Eye': eye, 'Nose': nose}
+    by_name = {'Fur': fur, 'Tail': tail, 'InnerEar': inner,
+               'EarOuter': ear_outer}
     for slot in obj.material_slots:
         key = slot.material.name.split('.')[0] if slot.material else 'Fur'
         slot.material = by_name.get(key, fur)
@@ -221,7 +336,7 @@ def add_lights():
                (0.66, 0.79, 1.0), 6.5, spread=95.0)
     # Backlight: almost directly opposite the camera and at ear height, so it
     # shines straight through the thin ear skin and lights it up from behind.
-    area_light('EarLight', (2.1, 4.2, 2.3), 5200.0 * LIGHT_SCALE * 0.62,
+    area_light('EarLight', (2.1, 4.2, 2.3), 5200.0 * LIGHT_SCALE * 0.44,
                (1.0, 0.76, 0.64), 1.8, target=Vector((-0.05, 0.0, 1.95)),
                spread=52.0)
     # Hair light: behind, high and camera-right, drawing a hot edge along the
