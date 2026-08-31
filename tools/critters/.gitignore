@@ -1,0 +1,4 @@
+*.obj
+*.mtl
+__pycache__/
+*.blend
