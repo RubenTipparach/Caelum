@@ -200,36 +200,6 @@ def build(voxel):
     return verts, faces, normals, face_mat
 
 
-def write_obj(path, verts, faces, normals, face_mat):
-    mtl_path = path.rsplit('.', 1)[0] + '.mtl'
-    with open(mtl_path, 'w') as fh:
-        for name, *_ in MATERIALS:
-            fh.write(f'newmtl {name}\nKd 0.8 0.8 0.8\n\n')
-
-    order = np.argsort(face_mat, kind='stable')
-    with open(path, 'w') as fh:
-        fh.write(f'# rabbit - {len(verts)} verts, {len(faces)} tris\n')
-        fh.write(f'mtllib {mtl_path.rsplit("/", 1)[-1]}\no Rabbit\n')
-        np.savetxt(fh, verts, fmt='v %.5f %.5f %.5f')
-        np.savetxt(fh, normals, fmt='vn %.4f %.4f %.4f')
-        current = -1
-        for start, stop in _runs(face_mat[order]):
-            m = face_mat[order[start]]
-            if m != current:
-                fh.write(f'usemtl {MATERIALS[m][0]}\n')
-                current = m
-            block = faces[order[start:stop]] + 1
-            np.savetxt(fh, np.repeat(block, 2, axis=1),
-                       fmt='f %d//%d %d//%d %d//%d')
-    return mtl_path
-
-
-def _runs(sorted_vals):
-    edges = np.flatnonzero(np.diff(sorted_vals)) + 1
-    bounds = np.concatenate(([0], edges, [len(sorted_vals)]))
-    return list(zip(bounds[:-1], bounds[1:]))
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--voxel', type=float, default=0.008)
@@ -242,7 +212,8 @@ def main():
         n = int((face_mat == i).sum())
         if n:
             print(f'  {name:<9} {n:>8,} faces')
-    write_obj(args.out, verts, faces, normals, face_mat)
+    sdf.write_obj(args.out, verts, faces, normals, face_mat,
+                  [name for name, *_ in MATERIALS])
     print(f'wrote {args.out}')
 
 

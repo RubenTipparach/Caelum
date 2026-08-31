@@ -164,3 +164,39 @@ def gradient_normals(fn, pts, eps=1e-3):
         n[:, axis] = fn(pts + off) - fn(pts - off)
     length = np.linalg.norm(n, axis=-1, keepdims=True)
     return n / np.maximum(length, 1e-12)
+
+
+# ---------------------------------------------------------------------------
+# export
+# ---------------------------------------------------------------------------
+
+def write_obj(path, verts, faces, normals, face_mat, names):
+    """Write an OBJ whose faces are grouped under `usemtl` by material,
+    so Blender imports them as separate material slots."""
+    mtl_path = path.rsplit('.', 1)[0] + '.mtl'
+    with open(mtl_path, 'w') as fh:
+        for name in names:
+            fh.write(f'newmtl {name}\nKd 0.8 0.8 0.8\n\n')
+
+    order = np.argsort(face_mat, kind='stable')
+    with open(path, 'w') as fh:
+        fh.write(f'# rabbit - {len(verts)} verts, {len(faces)} tris\n')
+        fh.write(f'mtllib {mtl_path.rsplit("/", 1)[-1]}\no Rabbit\n')
+        np.savetxt(fh, verts, fmt='v %.5f %.5f %.5f')
+        np.savetxt(fh, normals, fmt='vn %.4f %.4f %.4f')
+        current = -1
+        for start, stop in _runs(face_mat[order]):
+            m = face_mat[order[start]]
+            if m != current:
+                fh.write(f'usemtl {names[m]}\n')
+                current = m
+            block = faces[order[start:stop]] + 1
+            np.savetxt(fh, np.repeat(block, 2, axis=1),
+                       fmt='f %d//%d %d//%d %d//%d')
+    return mtl_path
+
+
+def _runs(sorted_vals):
+    edges = np.flatnonzero(np.diff(sorted_vals)) + 1
+    bounds = np.concatenate(([0], edges, [len(sorted_vals)]))
+    return list(zip(bounds[:-1], bounds[1:]))
